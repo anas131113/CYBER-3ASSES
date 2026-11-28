@@ -1,23 +1,33 @@
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
-from scapy.all import sniff, IP, TCP
+from scapy.all import sniff, IP, TCP, Raw
+from urllib.parse import unquote_plus
+from collections import defaultdict
 import threading, time, subprocess, ipaddress, datetime, joblib
 import pandas as pd
 
 WINDOW = 2.0
-FLOW_TIMEOUT = 10.0
-CONF_THRESHOLD = 0.40
-WEB_PORT = 8000            # ignore the dashboard's own traffic
+CONF_THRESHOLD = 0.60
+MIN_SYN = 8
+WEB_CONF_THRESHOLD = 0.70
+ALERT_COOLDOWN = 3.0
+WEB_PORT = 8000
+WEB_TARGET_PORTS = {80, 8080}
 
 bundle = joblib.load("sentry_live_model.pkl")
 model = bundle["model"]
 FEATURES = bundle["features"]
-print("Loaded AI model with features:", FEATURES)
+web_model = joblib.load("web_model.pkl")
+print("Loaded flow model + web model. Features:", FEATURES)
 
-flows = {}
+def new_src():
+    return {"ports": set(), "syn": 0, "ack": 0, "pkts": 0, "bytes": 0, "syn22": 0, "syn80": 0}
+
+src_stats = defaultdict(new_src)
+prev_flow_alerts = set()
 alerts = []
 blocked = set()
-alerted = set()
+last_alert = {}
 lock = threading.Lock()
 app = FastAPI()
 
@@ -31,91 +41,86 @@ def block(ip):
     subprocess.run(["iptables", "-I", "INPUT", "-s", ip, "-j", "DROP"])
     return "blocked (iptables)"
 
-def canon(a_ip, a_pt, b_ip, b_pt):
-    return tuple(sorted([(a_ip, a_pt), (b_ip, b_pt)]))
+def raise_alert(ip, attack, detail):
+    now = time.time()
+    k = (ip, attack)
+    if now - last_alert.get(k, 0) < ALERT_COOLDOWN:
+        return
+    last_alert[k] = now
+    action = block(ip)
+    alerts.append({
+        "time": datetime.datetime.now().strftime("%H:%M:%S"),
+        "ip": ip, "attack": attack, "detail": detail, "action": action,
+    })
+
+def inspect_http(pkt, src):
+    if Raw not in pkt:
+        return
+    data = pkt[Raw].load.decode("utf-8", "ignore")
+    if not (data.startswith("GET ") or data.startswith("POST ")):
+        return
+    line = data.split("\r\n")[0]
+    if "?" not in line:
+        return
+    decoded = unquote_plus(line.split("?", 1)[1].rsplit(" HTTP", 1)[0])
+    if str(web_model.predict([decoded])[0]) != "benign":
+        conf = web_model.predict_proba([decoded]).max()
+        if conf >= WEB_CONF_THRESHOLD:
+            with lock:
+                raise_alert(src, "SQL Injection", f"{conf*100:.0f}% — {decoded[:45]}")
 
 def analyze(pkt):
     if IP in pkt and TCP in pkt:
         ip = pkt[IP]; tcp = pkt[TCP]
         if tcp.sport == WEB_PORT or tcp.dport == WEB_PORT:
             return
-        key = canon(ip.src, tcp.sport, ip.dst, tcp.dport)
-        now = float(pkt.time)
-        fl = str(tcp.flags)
-        length = len(pkt)
+        if tcp.dport in WEB_TARGET_PORTS:
+            inspect_http(pkt, ip.src)
+        fl = str(tcp.flags); L = len(pkt); dport = tcp.dport
         with lock:
-            f = flows.get(key)
-            if f is None:
-                f = flows[key] = {"init": (ip.src, tcp.sport), "src": ip.src,
-                                  "first": now, "last": now, "fp": 0, "bp": 0,
-                                  "fb": 0, "bb": 0, "syn": 0, "ack": 0, "psh": 0}
-            f["last"] = now
-            if (ip.src, tcp.sport) == f["init"]:
-                f["fp"] += 1; f["fb"] += length
-            else:
-                f["bp"] += 1; f["bb"] += length
-            if "S" in fl: f["syn"] += 1
-            if "A" in fl: f["ack"] += 1
-            if "P" in fl: f["psh"] += 1
+            s = src_stats[ip.src]
+            s["pkts"] += 1; s["bytes"] += L
+            if "S" in fl and "A" not in fl:
+                s["syn"] += 1; s["ports"].add(dport)
+                if dport == 22: s["syn22"] += 1
+                if dport == 80: s["syn80"] += 1
+            if "A" in fl:
+                s["ack"] += 1
 
-def features_of(f):
-    dur = (f["last"] - f["first"]) * 1e6
-    dur_s = dur / 1e6
-    tp = f["fp"] + f["bp"]; tb = f["fb"] + f["bb"]
-    rate = lambda x: x / dur_s if dur_s > 0 else 0.0
+def src_features(s):
+    nports = len(s["ports"]); syn = s["syn"]; pkts = s["pkts"]; byt = s["bytes"]
     return {
-        "Flow Duration": dur,
-        "Total Fwd Packets": f["fp"],
-        "Total Backward Packets": f["bp"],
-        "Total Length of Fwd Packets": f["fb"],
-        "Total Length of Bwd Packets": f["bb"],
-        "Flow Bytes/s": rate(tb),
-        "Flow Packets/s": rate(tp),
-        "Fwd Packets/s": rate(f["fp"]),
-        "Bwd Packets/s": rate(f["bp"]),
-        "SYN Flag Count": f["syn"],
-        "ACK Flag Count": f["ack"],
-        "PSH Flag Count": f["psh"],
-        "Average Packet Size": (tb / tp if tp > 0 else 0.0),
+        "n_ports": nports, "n_syn": syn, "n_ack": s["ack"],
+        "n_packets": pkts, "n_bytes": byt, "syn22": s["syn22"], "syn80": s["syn80"],
+        "avg_size": (byt / pkts if pkts else 0.0),
+        "syn_per_port": (syn / nports if nports else 0.0),
     }
 
 def checker():
+    global src_stats, prev_flow_alerts
     while True:
         time.sleep(WINDOW)
-        wall = time.time()
         with lock:
-            items = list(flows.items())
-        if not items:
-            continue
-        rows, srcs = [], []
-        for key, f in items:
-            feat = features_of(f)
-            rows.append([feat[c] for c in FEATURES])
-            srcs.append(f["src"])
-        X = pd.DataFrame(rows, columns=FEATURES)
-        try:
-            preds = model.predict(X)
-            probs = model.predict_proba(X).max(axis=1)
-            from collections import Counter
-            print("[debug] flows:", len(preds), "| predictions:", dict(Counter(str(p) for p in preds)))
-        except Exception as e:
-            print("predict error:", e)
-            continue
-        for src, label, conf in zip(srcs, preds, probs):
-            if str(label) != "normal" and conf >= CONF_THRESHOLD:
-                if (src, str(label)) in alerted:
-                    continue
-                alerted.add((src, str(label)))
-                action = block(src)
-                alerts.append({
-                    "time": datetime.datetime.now().strftime("%H:%M:%S"),
-                    "ip": src, "attack": str(label),
-                    "detail": f"{conf*100:.0f}% confidence", "action": action,
-                })
-        with lock:
-            for key, f in items:
-                if wall - f["last"] > FLOW_TIMEOUT:
-                    flows.pop(key, None)
+            snap = src_stats
+            src_stats = defaultdict(new_src)
+        current = {}
+        for src, s in snap.items():
+            if s["pkts"] <= 0:
+                continue
+            feat = src_features(s)
+            gated = (s["syn"] < MIN_SYN and s["syn22"] < 3 and len(s["ports"]) < 10)
+            if gated:
+                print(f"[dbg GATED] syn22={feat['syn22']} syn={feat['n_syn']} ports={feat['n_ports']} ack={feat['n_ack']} pkts={feat['n_packets']}")
+                continue
+            X = pd.DataFrame([[feat[c] for c in FEATURES]], columns=FEATURES)
+            lab = str(model.predict(X)[0]); conf = float(model.predict_proba(X).max())
+            print(f"[dbg] pred={lab} conf={conf:.2f} syn22={feat['syn22']} syn={feat['n_syn']} ports={feat['n_ports']} ack={feat['n_ack']} pkts={feat['n_packets']}")
+            if lab != "normal" and conf >= CONF_THRESHOLD:
+                current[(src, lab)] = conf
+        for (src, lab) in set(current) - prev_flow_alerts:
+            with lock:
+                raise_alert(src, lab, f"{current[(src, lab)]*100:.0f}% confidence")
+        prev_flow_alerts = set(current)
 
 threading.Thread(target=checker, daemon=True).start()
 threading.Thread(target=lambda: sniff(iface="lo", filter="tcp", prn=analyze, store=False), daemon=True).start()
@@ -129,7 +134,7 @@ def home():
     return PAGE
 
 PAGE = """
-<!doctype html><html><head><meta charset="utf-8"><title>SENTRY SOC — AI</title>
+<!doctype html><html><head><meta charset="utf-8"><title>Cyber 3asses</title>
 <style>
  body{margin:0;background:#0b1020;color:#e5e9f0;font-family:system-ui,sans-serif}
  header{padding:18px 28px;background:#111831;border-bottom:2px solid #1d4ed8}
@@ -147,16 +152,17 @@ PAGE = """
  .big{font-size:34px;font-weight:700;color:#3b82f6}
  .blocked li{font-family:monospace;color:#fca5a5;padding:4px 0;list-style:none}
 </style></head><body>
-<header><h1>SENTRY <span>SOC · IA</span></h1><div class="sub">Détection par intelligence artificielle (Random Forest) · temps réel</div></header>
+<header><h1>CYBER <span>3ASSES</span></h1><div class="sub">IDPS intelligent · détection réseau + web par IA · temps réel</div></header>
 <div class="wrap">
  <div class="card" style="max-width:220px;flex:0"><h2>Alertes totales</h2><div class="big" id="total">0</div></div>
  <div class="card"><h2>Alertes de l'IA</h2>
-  <table><thead><tr><th>Heure</th><th>Attaque (IA)</th><th>IP source</th><th>Confiance</th><th>Action</th></tr></thead>
+  <table><thead><tr><th>Heure</th><th>Attaque</th><th>IP source</th><th>Détail</th><th>Action</th></tr></thead>
   <tbody id="rows"></tbody></table></div>
  <div class="card" style="max-width:260px;flex:0"><h2>IP bloquées</h2><ul class="blocked" id="blocked"></ul></div>
 </div>
 <script>
-const COLORS = {port_scan:'#78350f',syn_flood:'#7f1d1d',ssh_brute:'#4c1d95'};async function tick(){
+const COLORS = {port_scan:'#78350f',syn_flood:'#7f1d1d',ssh_brute:'#4c1d95','SQL Injection':'#831843'};
+async function tick(){
  const s = await (await fetch('/api/state')).json();
  document.getElementById('total').textContent = s.total;
  document.getElementById('rows').innerHTML = s.alerts.map(a=>
