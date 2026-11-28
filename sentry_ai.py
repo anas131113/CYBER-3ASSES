@@ -11,6 +11,7 @@ CONF_THRESHOLD = 0.60
 MIN_SYN = 8
 WEB_CONF_THRESHOLD = 0.70
 ALERT_COOLDOWN = 3.0
+FLOW_GRACE = 15.0
 WEB_PORT = 8000
 WEB_TARGET_PORTS = {80, 8080}
 
@@ -24,7 +25,7 @@ def new_src():
     return {"ports": set(), "syn": 0, "ack": 0, "pkts": 0, "bytes": 0, "syn22": 0, "syn80": 0}
 
 src_stats = defaultdict(new_src)
-prev_flow_alerts = set()
+flow_last_seen = {}
 alerts = []
 blocked = set()
 last_alert = {}
@@ -97,30 +98,47 @@ def src_features(s):
     }
 
 def checker():
-    global src_stats, prev_flow_alerts
+    global src_stats
     while True:
         time.sleep(WINDOW)
+        now = time.time()
         with lock:
             snap = src_stats
             src_stats = defaultdict(new_src)
-        current = {}
+        rows, srcs = [], []
         for src, s in snap.items():
             if s["pkts"] <= 0:
                 continue
-            feat = src_features(s)
-            gated = (s["syn"] < MIN_SYN and s["syn22"] < 3 and len(s["ports"]) < 10)
+            gated = (s["syn"] < MIN_SYN and s["syn22"] < 2 and len(s["ports"]) < 10)
+            if s["syn22"] > 0 or not gated:
+                print(f"[dbg] syn22={s['syn22']} syn={s['syn']} ports={len(s['ports'])} ack={s['ack']} pkts={s['pkts']} gated={gated}")
             if gated:
-                print(f"[dbg GATED] syn22={feat['syn22']} syn={feat['n_syn']} ports={feat['n_ports']} ack={feat['n_ack']} pkts={feat['n_packets']}")
                 continue
-            X = pd.DataFrame([[feat[c] for c in FEATURES]], columns=FEATURES)
-            lab = str(model.predict(X)[0]); conf = float(model.predict_proba(X).max())
-            print(f"[dbg] pred={lab} conf={conf:.2f} syn22={feat['syn22']} syn={feat['n_syn']} ports={feat['n_ports']} ack={feat['n_ack']} pkts={feat['n_packets']}")
+            feat = src_features(s)
+            rows.append([feat[c] for c in FEATURES])
+            srcs.append(src)
+        if not rows:
+            continue
+        X = pd.DataFrame(rows, columns=FEATURES)
+        try:
+            preds = model.predict(X)
+            probs = model.predict_proba(X).max(axis=1)
+        except Exception as e:
+            print("predict error:", e)
+            continue
+        seen = {}
+        for src, label, conf in zip(srcs, preds, probs):
+            print(f"[dbg pred] {label} conf={conf:.2f}")
+            lab = str(label)
             if lab != "normal" and conf >= CONF_THRESHOLD:
-                current[(src, lab)] = conf
-        for (src, lab) in set(current) - prev_flow_alerts:
-            with lock:
-                raise_alert(src, lab, f"{current[(src, lab)]*100:.0f}% confidence")
-        prev_flow_alerts = set(current)
+                k = (src, lab)
+                if k not in seen or conf > seen[k]:
+                    seen[k] = conf
+        for (src, lab), conf in seen.items():
+            if now - flow_last_seen.get((src, lab), 0) > FLOW_GRACE:
+                with lock:
+                    raise_alert(src, lab, f"{conf*100:.0f}% confidence")
+            flow_last_seen[(src, lab)] = now
 
 threading.Thread(target=checker, daemon=True).start()
 threading.Thread(target=lambda: sniff(iface="lo", filter="tcp", prn=analyze, store=False), daemon=True).start()
