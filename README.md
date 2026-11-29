@@ -1,124 +1,168 @@
-# 🛡️ Cyber 3asses
+<div align="center">
 
-**An AI-powered Network Intrusion Detection & Prevention System (IDPS).**
+# 🛡️ CYBER 3ASSES
 
-> *"3assas"* (عسّاس) is Tunisian for *watchman* — and it watches your network, then **assesses** every connection with machine learning.
+### AI-Powered Intrusion Detection & Prevention System (IDPS) · Mini-SOC
 
-Cyber 3asses sniffs live network traffic, extracts per-connection features, and uses a trained machine-learning model to classify each flow as normal or malicious — then automatically blocks the attacker and shows everything on a real-time SOC dashboard. No signatures, no hand-written rules: the detection is learned.
+*Simulate real attacks → detect them live with AI → auto-block the attacker → watch it all on a real-time SOC dashboard.*
+
+![Python](https://img.shields.io/badge/Python-3.10-blue?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-engine-009688?logo=fastapi&logoColor=white)
+![React](https://img.shields.io/badge/React-dashboard-61dafb?logo=react&logoColor=black)
+![scikit-learn](https://img.shields.io/badge/scikit--learn-ML-f7931e?logo=scikitlearn&logoColor=white)
+![Scapy](https://img.shields.io/badge/Scapy-packet%20capture-red)
+![License](https://img.shields.io/badge/license-educational-lightgrey)
+
+</div>
 
 ---
 
-## 🎯 What it does
+## 📖 Overview
+
+**Cyber 3asses** is a self-contained, AI-driven mini-SOC built for the *Projet Python* module at **TEK-UP University**. It combines the two project tracks — **NIDS (Project 1)** and **intelligent SOC (Project 5)** — into one live system.
+
+It doesn't use hand-written signature rules. Instead, three machine-learning models watch live network and web traffic, classify attacks in real time, and trigger automatic mitigation — all visualised on a React security-operations dashboard.
 
 ```
-Attacker                 Victim + Cyber 3asses (Ubuntu)
- nmap / Scapy  ─────▶   ┌──────────────────────────────────────┐
- Paramiko              │  1. Capture live packets (Scapy)       │
-                       │  2. Build flow features                │
-                       │  3. AI classifies the flow (ML)        │
-                       │  4. Block attacker (iptables)          │
-                       │  5. Show on SOC dashboard (FastAPI)    │
-                       └──────────────────────────────────────┘
+┌──────────────┐     attacks      ┌──────────────┐    detections    ┌──────────────┐
+│   Attacker   │ ───────────────▶ │   NovaBank   │ ───────────────▶ │    SENTRY    │
+│  (scripts /  │   SQLi · XSS     │ (vuln. target│   packet +       │   AI engine  │
+│   manual)    │   brute · scan   │   Flask app) │   HTTP sniffing  │  + dashboard │
+└──────────────┘                  └──────────────┘                  └──────┬───────┘
+                                         ▲                                  │
+                                         │        403 / iptables block      │
+                                         └──────────────────────────────────┘
 ```
-
-Everything happens in real time, inside an isolated lab.
 
 ---
 
 ## ✨ Features
 
-- **Live packet capture & flow reconstruction** from raw traffic (Scapy)
-- **AI-based detection** — a Random Forest model classifies each connection
-- **Automatic prevention (IPS)** — malicious IPs are blocked with `iptables`
-- **Real-time SOC dashboard** — live alerts, attack type, confidence, blocked IPs
-- **Two trained models:**
-  - **Benchmark model** — trained on the public **CICIDS2017** dataset (7 attack types, ~99% accuracy)
-  - **Live model** — trained on traffic captured in our own lab, so it matches real-time detection perfectly
+- **9 attack types detected** across **3 AI models**
+- **Live React SOC dashboard** — charts, severity levels, target ports, dark/light mode, toast alerts
+- **Automatic mitigation** — iptables drop on detection
+- **Manual kill-switch** — one click serves a `403 Access Denied` page to any attacker
+- **Zero-day detection** — an autoencoder flags attacks it was never trained on
+- **Fully offline** — React/Recharts libraries vendored locally; no internet needed to run
 
 ---
 
-## 🔓 Attacks & detection
+## 🧠 Detection Engine — how it works
 
-| Attack | Layer | How it's launched | How it's detected |
-|---|---|---|---|
-| Port Scan | Network | `nmap` | Flow features → ML |
-| SYN Flood | Transport | Scapy | Flow features → ML |
-| SSH Brute Force | Application | Paramiko | Flow features → ML |
-| SQL Injection *(planned)* | Web | DVWA | HTTP payload inspection |
+| Model | Type | Catches | Technique |
+|-------|------|---------|-----------|
+| **Flow model** | RandomForest (supervised) | `port_scan`, `syn_flood`, `ssh_brute` | Per-source windowed flow features (SYN rate, ports, packet stats) |
+| **Web model** | LogisticRegression + TF-IDF | `SQL Injection`, `XSS`, `Command Injection`, `Path Traversal` | Character n-gram text classification of HTTP payloads |
+| **Rate rule** | Heuristic | `Web Brute Force` | Cumulative failed-login counter per source |
+| **Autoencoder** | MLP (unsupervised) | `Unknown Anomaly` (zero-day) | Reconstruction error on traffic it has never seen |
 
-All attacks are performed **only against our own machines in an isolated lab.**
-
----
-
-## 🧠 The machine learning
-
-- **Features:** per-flow statistics — duration, forward/backward packets & bytes, packets/sec, SYN/ACK/PSH flag counts, average packet size.
-- **Model:** `RandomForestClassifier` (scikit-learn).
-- **Training data:** CICIDS2017 (benchmark) + our own captured lab traffic (live).
-- The live model is trained with the **exact same feature extractor** used at runtime, so there's no train/serve mismatch.
+**Pipeline:** Scapy sniffs the interface → packets aggregated into 2-second per-source windows → 9 flow features extracted → models score each window → alert raised + attacker auto-blocked → pushed to the dashboard.
 
 ---
 
-## 🧰 Tech stack
+## 🗂️ Project structure
 
-Python · Scapy · scikit-learn · pandas · FastAPI · iptables · Docker (DVWA target)
-
----
-
-## 📁 Project structure
-
-| File | Role |
-|---|---|
-| `sniff_test.py` | Minimal packet sniffer (capture proof) |
-| `sentry.py` | First rule-based detector |
-| `sentry_web.py` | Rule-based detection + dashboard |
-| `sentry_ai.py` | **Main app** — flow extractor + AI detection + dashboard + IPS |
-| `capture.py` | Records labeled lab traffic → `data_live.csv` |
-| `train.py` | Trains on CICIDS2017 (benchmark model) |
-| `train_live.py` | Trains on live-friendly feature subset |
-| `train_own.py` | Trains on our own captured data (live model) |
-| `syn_flood.py` | SYN flood attack (Scapy) |
-| `ssh_brute.py` | SSH brute force attack (Paramiko) |
-
----
-
-## 🚀 Setup & usage
-
-```bash
-# 1. Environment
-python3 -m venv venv
-source venv/bin/activate
-pip install scapy fastapi uvicorn scikit-learn pandas xgboost joblib paramiko
-
-# 2. Train the live model on captured data
-python train_own.py
-
-# 3. Run Cyber 3asses (needs root for packet capture + iptables)
-sudo venv/bin/python -m uvicorn sentry_ai:app --host 0.0.0.0 --port 8000
-
-# 4. Open the dashboard
-#    http://127.0.0.1:8000
-
-# 5. Launch an attack (from another terminal / machine)
-nmap <target-ip>
-sudo venv/bin/python syn_flood.py
-sudo venv/bin/python ssh_brute.py
+```
+Cyber 3asses/
+├── sentry_ai.py            # Main engine + React SOC dashboard (FastAPI)
+├── target_app.py           # NovaBank — vulnerable Flask target app
+├── static/                 # Vendored React / Recharts / Babel (offline)
+├── attacks/                # Attack simulations
+│   ├── syn_flood.py        #   SYN flood (Scapy)
+│   ├── ssh_brute.py        #   SSH brute force (Paramiko)
+│   ├── web_brute.py        #   Web login brute force
+│   ├── web_attacks.py      #   XSS / command injection / path traversal
+│   ├── sqli_attack.py      #   SQL injection
+│   └── mystery_attack.py   #   Novel flood (tests zero-day detection)
+├── training/               # Model training
+│   ├── capture_agg.py      #   Capture live flow features → data_live.csv
+│   ├── train_own.py        #   Train flow model (RandomForest)
+│   ├── train_web.py        #   Train web payload model (multi-class)
+│   └── train_autoencoder.py#   Train anomaly model (autoencoder)
+├── *.pkl                   # Trained models
+└── archive/                # Earlier prototypes
 ```
 
 ---
 
-## 🗺️ Roadmap
+## 🚀 Getting started
 
-- [ ] SQL Injection attack + HTTP payload-based detector
-- [ ] Autoencoder for unknown / zero-day attacks
-- [ ] React dashboard + Wazuh integration
-- [ ] Two-machine demo (Kali attacker → Ubuntu defender)
+### Requirements
+```bash
+python3 -m venv venv
+source venv/bin/activate
+pip install fastapi uvicorn scapy scikit-learn pandas numpy joblib flask paramiko requests
+```
+
+### Run (3 terminals)
+
+**1. Target app — NovaBank**
+```bash
+python3 target_app.py
+# → http://0.0.0.0:5000
+```
+
+**2. SENTRY — AI engine + dashboard** (needs root for packet capture)
+```bash
+sudo venv/bin/python -m uvicorn sentry_ai:app --host 0.0.0.0 --port 8000
+# → http://0.0.0.0:8000
+```
+
+**3. Launch an attack**
+```bash
+python3 attacks/web_attacks.py        # XSS, cmdi, traversal
+python3 attacks/syn_flood.py          # SYN flood
+sudo venv/bin/python attacks/mystery_attack.py   # zero-day test
+```
+
+Open **http://0.0.0.0:8000** and watch the alerts land in real time.
 
 ---
 
-## 👤 Author
+## 🎯 Testing from NovaBank (manual, no scripts)
 
-**Anas Mokdad** — Cybersecurity Engineering student, TEK-UP University (Tunisia)
-Project for the *Python Security* module.
+Log in / search on NovaBank to trigger detections by hand:
 
-> ⚠️ For educational use only. All attacks must be run in an isolated, authorized lab.
+| Attack | Where | Input |
+|--------|-------|-------|
+| **SQLi login bypass** | `/login` username | `admin' -- ` |
+| **SQLi data leak** | dashboard search | `' UNION SELECT username, password FROM users -- ` |
+| **XSS** | dashboard search | `<script>alert('hacked')</script>` |
+| **Command injection** | dashboard search | `; cat /etc/passwd` |
+| **Path traversal** | dashboard search | `../../../../etc/passwd` |
+| **Brute force** | `/login` | submit wrong passwords 6+ times |
+
+---
+
+## 🧯 Mitigation
+
+- **Automatic:** on detection, SENTRY runs `iptables -I INPUT -s <ip> -j DROP`.
+- **Manual kill-switch:** tick an IP in the dashboard's *IP bloquées · kill-switch* panel → NovaBank serves that IP a styled **403 Access Denied** page. Untick to restore access.
+
+> On localhost all traffic is `127.0.0.1`, so blocking is simulated (`would block (loopback, safe)`). Real kernel-level blocking applies in a two-machine setup (attacker on a separate host, e.g. Kali).
+
+---
+
+## 📊 Dashboard
+
+The SOC dashboard (served at `/`) is a self-contained React app featuring:
+
+- **KPI cards** — total alerts, critical threats, attack types, blocked IPs
+- **Charts** — attacks by type, attack distribution, top targeted ports
+- **Alert log** — time, severity, attack, source IP, **target port**, detail, action
+- **Detail drawer** — click any alert for full payload / confidence / port
+- **Kill-switch** — manual ban toggles per IP
+- **Dark / light** mode, live clock, toast notifications
+
+---
+
+## 👥 Team
+
+Project for the *Projet Python* module — TEK-UP University.
+**Anas Mokdad · Nesrine Ben Dhafer · Dhia Albouchi**
+
+---
+
+<div align="center">
+<sub>⚠️ NovaBank is intentionally vulnerable and for educational use only. Do not deploy it anywhere real.</sub>
+</div>
