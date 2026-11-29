@@ -10,10 +10,11 @@ WINDOW = 2.0
 CONF_THRESHOLD = 0.60
 MIN_SYN = 8
 WEB_CONF_THRESHOLD = 0.70
+WEB_BRUTE_THRESHOLD = 5
 ALERT_COOLDOWN = 3.0
 FLOW_GRACE = 15.0
 WEB_PORT = 8000
-WEB_TARGET_PORTS = {80, 8080}
+WEB_TARGET_PORTS = {80, 8080, 5000}
 
 bundle = joblib.load("sentry_live_model.pkl")
 model = bundle["model"]
@@ -22,10 +23,12 @@ web_model = joblib.load("web_model.pkl")
 print("Loaded flow model + web model. Features:", FEATURES)
 
 def new_src():
-    return {"ports": set(), "syn": 0, "ack": 0, "pkts": 0, "bytes": 0, "syn22": 0, "syn80": 0}
+    return {"ports": set(), "syn": 0, "ack": 0, "pkts": 0, "bytes": 0, "syn22": 0, "syn80": 0, "login": 0}
 
 src_stats = defaultdict(new_src)
 flow_last_seen = {}
+login_total = defaultdict(int)
+login_last = {}
 alerts = []
 blocked = set()
 last_alert = {}
@@ -61,14 +64,25 @@ def inspect_http(pkt, src):
     if not (data.startswith("GET ") or data.startswith("POST ")):
         return
     line = data.split("\r\n")[0]
-    if "?" not in line:
-        return
-    decoded = unquote_plus(line.split("?", 1)[1].rsplit(" HTTP", 1)[0])
-    if str(web_model.predict([decoded])[0]) != "benign":
-        conf = web_model.predict_proba([decoded]).max()
-        if conf >= WEB_CONF_THRESHOLD:
-            with lock:
-                raise_alert(src, "SQL Injection", f"{conf*100:.0f}% — {decoded[:45]}")
+    if line.startswith("POST") and "/login" in line:
+        with lock:
+            login_total[src] += 1
+            login_last[src] = time.time()
+    payloads = []
+    if "?" in line:
+        payloads.append(line.split("?", 1)[1].rsplit(" HTTP", 1)[0])
+    if data.startswith("POST") and "\r\n\r\n" in data:
+        body = data.split("\r\n\r\n", 1)[1]
+        if body.strip():
+            payloads.append(body)
+    for raw in payloads:
+        decoded = unquote_plus(raw)
+        if str(web_model.predict([decoded])[0]) != "benign":
+            conf = web_model.predict_proba([decoded]).max()
+            if conf >= WEB_CONF_THRESHOLD:
+                with lock:
+                    raise_alert(src, "SQL Injection", f"{conf*100:.0f}% — {decoded[:45]}")
+                break
 
 def analyze(pkt):
     if IP in pkt and TCP in pkt:
@@ -109,36 +123,42 @@ def checker():
         for src, s in snap.items():
             if s["pkts"] <= 0:
                 continue
-            gated = (s["syn"] < MIN_SYN and s["syn22"] < 2 and len(s["ports"]) < 10)
-            if s["syn22"] > 0 or not gated:
-                print(f"[dbg] syn22={s['syn22']} syn={s['syn']} ports={len(s['ports'])} ack={s['ack']} pkts={s['pkts']} gated={gated}")
-            if gated:
+            if s["syn"] < MIN_SYN and s["syn22"] < 2 and len(s["ports"]) < 10:
                 continue
             feat = src_features(s)
             rows.append([feat[c] for c in FEATURES])
             srcs.append(src)
-        if not rows:
-            continue
-        X = pd.DataFrame(rows, columns=FEATURES)
-        try:
-            preds = model.predict(X)
-            probs = model.predict_proba(X).max(axis=1)
-        except Exception as e:
-            print("predict error:", e)
-            continue
-        seen = {}
-        for src, label, conf in zip(srcs, preds, probs):
-            print(f"[dbg pred] {label} conf={conf:.2f}")
-            lab = str(label)
-            if lab != "normal" and conf >= CONF_THRESHOLD:
-                k = (src, lab)
-                if k not in seen or conf > seen[k]:
-                    seen[k] = conf
-        for (src, lab), conf in seen.items():
-            if now - flow_last_seen.get((src, lab), 0) > FLOW_GRACE:
-                with lock:
-                    raise_alert(src, lab, f"{conf*100:.0f}% confidence")
-            flow_last_seen[(src, lab)] = now
+        if rows:
+            X = pd.DataFrame(rows, columns=FEATURES)
+            try:
+                preds = model.predict(X)
+                probs = model.predict_proba(X).max(axis=1)
+            except Exception as e:
+                print("predict error:", e)
+                preds, probs = [], []
+            seen = {}
+            for src, label, conf in zip(srcs, preds, probs):
+                lab = str(label)
+                if lab != "normal" and conf >= CONF_THRESHOLD:
+                    k = (src, lab)
+                    if k not in seen or conf > seen[k]:
+                        seen[k] = conf
+            for (src, lab), conf in seen.items():
+                if now - flow_last_seen.get((src, lab), 0) > FLOW_GRACE:
+                    with lock:
+                        raise_alert(src, lab, f"{conf*100:.0f}% confidence")
+                flow_last_seen[(src, lab)] = now
+        for src in list(login_total.keys()):
+            if now - login_last.get(src, 0) > 30:
+                login_total.pop(src, None); login_last.pop(src, None)
+                flow_last_seen.pop((src, "Web Brute Force"), None)
+                continue
+            if login_total[src] >= WEB_BRUTE_THRESHOLD:
+                k = (src, "Web Brute Force")
+                if now - flow_last_seen.get(k, 0) > FLOW_GRACE:
+                    with lock:
+                        raise_alert(src, "Web Brute Force", f"{login_total[src]} login attempts")
+                flow_last_seen[k] = now
 
 threading.Thread(target=checker, daemon=True).start()
 threading.Thread(target=lambda: sniff(iface="lo", filter="tcp", prn=analyze, store=False), daemon=True).start()
@@ -179,7 +199,7 @@ PAGE = """
  <div class="card" style="max-width:260px;flex:0"><h2>IP bloquées</h2><ul class="blocked" id="blocked"></ul></div>
 </div>
 <script>
-const COLORS = {port_scan:'#78350f',syn_flood:'#7f1d1d',ssh_brute:'#4c1d95','SQL Injection':'#831843'};
+const COLORS = {port_scan:'#78350f',syn_flood:'#7f1d1d',ssh_brute:'#4c1d95','SQL Injection':'#831843','Web Brute Force':'#0e7490'};
 async function tick(){
  const s = await (await fetch('/api/state')).json();
  document.getElementById('total').textContent = s.total;
