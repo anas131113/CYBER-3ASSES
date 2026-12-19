@@ -189,3 +189,81 @@
 ================================================================================
   ⚠️  NovaBank est volontairement vulnérable — usage pédagogique uniquement.
 ================================================================================
+
+
+1. SQL Injection — login bypass (the money shot)
+Go to 127.0.0.1:5000/login. Enter:
+
+Username:  (with a space after --)
+Password: anything, e.g. x
+
+→ You log in as admin without the password. Dashboard shows admin's balance. SENTRY fires SQL Injection.
+
+2. 
+
+→ It leaks every username + password into the product table. SENTRY fires SQL Injection.
+
+3. SQL Injection — error-based
+In the search box type a single quote: '
+→ You get a raw SQL error (proves the injection point). Fires SQL Injection.
+
+4. XSS — reflected
+In the search box type:
+
+<script>alert('hacked')</script>
+
+→ On NovaBank it pops the alert (the app is vulnerable). On your SENTRY dashboard it stays plain text (your dashboard is now safe). Fires XSS.
+
+5. Command Injection
+In the search box type:
+
+; cat /etc/passwd
+
+→ Fires Command Injection.
+
+6. Path Traversal
+In the search box type:
+
+../../../../etc/passwd
+
+→ Fires Path Traversal.
+
+7. Web Brute Force — by hand
+Go back to /login and submit 6+ times fast with wrong passwords (e.g. admin / wrong1, wrong2, …). After ~5 tries within the window → SENTRY fires Web Brute Force.
+
+******************************
+cyber 3asses : sudo venv/bin/python -m uvicorn sentry_ai:app --host 0.0.0.0 --port 8000
+NovaBank: python3 target_app.py
+
+
+
+
+
+
+logins :
+username : admin 
+PASSWORD : S3cur3P@ss2024 
+
+***************************************
+
+Web attacks: 
+SQL injection : admin' --
+SQL Injection: ' UNION SELECT username, password FROM users --
+XSS: <script>alert('hacked')</script>
+command injection: ; cat /etc/passwd
+path traversal : ../../../../etc/passwd
+
+
+**************************************
+
+local attacks: 
+
+nmap 127.0.0.1
+sudo venv/bin/python attacks/syn_flood.py
+sudo venv/bin/python attacks/ssh_brute.py
+sudo venv/bin/python attacks/mystery_attack.py
+python3 sqli_attack.py
+
+
+
+
