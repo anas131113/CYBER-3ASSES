@@ -1,0 +1,191 @@
+================================================================================
+  CYBER 3ASSES — LISTE DES ATTAQUES DE TEST
+================================================================================
+  Cible : NovaBank  (http://127.0.0.1:5000)
+  Moteur / Dashboard SENTRY : http://127.0.0.1:8000
+  Lancer les 3 terminaux avant de tester :
+    1) python3 target_app.py
+    2) sudo venv/bin/python -m uvicorn sentry_ai:app --host 0.0.0.0 --port 8000
+    3) (ce terminal) pour lancer les scripts d'attaque
+================================================================================
+
+
+################################################################################
+#  PARTIE A — ATTAQUES PAR SCRIPT (terminal)
+################################################################################
+
+--------------------------------------------------------------------------------
+[1] SCAN DE PORTS  (port_scan)  — détecté par : modèle réseau (RandomForest)
+--------------------------------------------------------------------------------
+  Outil : nmap
+  Commande :
+      nmap 127.0.0.1
+  Résultat attendu dans SENTRY : Port Scan  (sévérité MEDIUM)
+
+
+--------------------------------------------------------------------------------
+[2] SYN FLOOD  (syn_flood)  — détecté par : modèle réseau (RandomForest)
+--------------------------------------------------------------------------------
+  Script : attacks/syn_flood.py  (Scapy, inonde 127.0.0.1:80 de paquets SYN)
+  Commande :
+      sudo venv/bin/python attacks/syn_flood.py
+  Résultat attendu dans SENTRY : SYN Flood  (sévérité HIGH)
+
+
+--------------------------------------------------------------------------------
+[3] SSH BRUTE FORCE  (ssh_brute)  — détecté par : modèle réseau (RandomForest)
+--------------------------------------------------------------------------------
+  Script : attacks/ssh_brute.py  (Paramiko, essais de connexion SSH en parallèle)
+  Commande :
+      python3 attacks/ssh_brute.py
+  Résultat attendu dans SENTRY : SSH Brute  (sévérité CRITICAL)
+  Port ciblé : 22
+
+
+--------------------------------------------------------------------------------
+[4] ATTAQUES WEB GROUPÉES  (XSS + Command Injection + Path Traversal)
+     — détecté par : modèle web (texte multi-classes)
+--------------------------------------------------------------------------------
+  Script : attacks/web_attacks.py  (envoie les payloads à /dashboard?q= de NovaBank)
+  Commande :
+      python3 attacks/web_attacks.py
+  Résultats attendus dans SENTRY (3 alertes distinctes) :
+      - XSS                 (HIGH)
+      - Command Injection   (CRITICAL)
+      - Path Traversal      (HIGH)
+
+
+--------------------------------------------------------------------------------
+[5] WEB LOGIN BRUTE FORCE  (Web Brute Force)  — détecté par : règle de cadence
+--------------------------------------------------------------------------------
+  Script : attacks/web_brute.py  (envoie de nombreuses tentatives POST /login)
+  Commande :
+      python3 attacks/web_brute.py
+  Résultat attendu dans SENTRY : Web Brute Force  (sévérité HIGH)
+
+
+--------------------------------------------------------------------------------
+[6] ATTAQUE INCONNUE / ZERO-DAY  (Unknown Anomaly)  — détecté par : autoencodeur
+--------------------------------------------------------------------------------
+  Script : attacks/mystery_attack.py  (flood de gros paquets PSH-ACK vers un port
+           jamais vu — attaque que le modèle n'a JAMAIS apprise)
+  Commande :
+      sudo venv/bin/python attacks/mystery_attack.py
+  Résultat attendu dans SENTRY : Unknown Anomaly  (sévérité MEDIUM)
+  >>> C'est la preuve de la détection zero-day par IA (sans règle ni signature).
+
+
+--------------------------------------------------------------------------------
+[7] SQL INJECTION PAR SCRIPT  (SQL Injection)  — (ancien script, optionnel)
+--------------------------------------------------------------------------------
+  Script : attacks/sqli_attack.py
+  Commande :
+      python3 attacks/sqli_attack.py
+  Résultat attendu dans SENTRY : SQL Injection  (sévérité CRITICAL)
+
+
+
+################################################################################
+#  PARTIE B — ATTAQUES MANUELLES DEPUIS L'APPLICATION NOVABANK (navigateur)
+#  (aucun script — on tape tout à la main dans l'app, à http://127.0.0.1:5000)
+################################################################################
+
+--------------------------------------------------------------------------------
+[M1] SQL INJECTION — CONTOURNEMENT DU LOGIN
+--------------------------------------------------------------------------------
+  Page    : /login
+  Champ   : Nom d'utilisateur
+  Entrer  : admin' --
+            (avec un espace après les deux tirets)
+  Mot de passe : n'importe quoi (ex: x)
+  Effet   : connexion en tant qu'admin SANS le bon mot de passe.
+  SENTRY  : SQL Injection (CRITICAL)
+
+
+--------------------------------------------------------------------------------
+[M2] SQL INJECTION — FUITE DE TOUS LES COMPTES
+--------------------------------------------------------------------------------
+  Page    : /dashboard (barre de recherche, après connexion)
+  Entrer  : ' UNION SELECT username, password FROM users --
+            (avec un espace après les deux tirets)
+  Effet   : affiche tous les utilisateurs + mots de passe.
+  SENTRY  : SQL Injection (CRITICAL)
+
+
+--------------------------------------------------------------------------------
+[M3] SQL INJECTION — BASÉE SUR L'ERREUR
+--------------------------------------------------------------------------------
+  Page    : /dashboard (barre de recherche)
+  Entrer  : '
+            (un seul guillemet simple)
+  Effet   : déclenche une erreur SQL brute (prouve le point d'injection).
+  SENTRY  : SQL Injection (CRITICAL)
+
+
+--------------------------------------------------------------------------------
+[M4] XSS — CROSS-SITE SCRIPTING (réfléchi)
+--------------------------------------------------------------------------------
+  Page    : /dashboard (barre de recherche)
+  Entrer  : <script>alert('hacked')</script>
+  Effet   : sur NovaBank, une popup s'exécute (l'app est vulnérable).
+            Sur le dashboard SENTRY, le payload reste du TEXTE (dashboard sécurisé).
+  SENTRY  : XSS (HIGH)
+
+
+--------------------------------------------------------------------------------
+[M5] COMMAND INJECTION — INJECTION DE COMMANDE
+--------------------------------------------------------------------------------
+  Page    : /dashboard (barre de recherche)
+  Entrer  : ; cat /etc/passwd
+  Effet   : tentative d'exécution d'une commande système.
+  SENTRY  : Command Injection (CRITICAL)
+
+
+--------------------------------------------------------------------------------
+[M6] PATH TRAVERSAL — TRAVERSÉE DE RÉPERTOIRE
+--------------------------------------------------------------------------------
+  Page    : /dashboard (barre de recherche)
+  Entrer  : ../../../../etc/passwd
+  Effet   : tentative d'accès à des fichiers hors de l'application.
+  SENTRY  : Path Traversal (HIGH)
+
+
+--------------------------------------------------------------------------------
+[M7] WEB LOGIN BRUTE FORCE — À LA MAIN
+--------------------------------------------------------------------------------
+  Page    : /login
+  Action  : soumettre 6 fois ou plus, rapidement, de mauvais identifiants
+            (ex : admin / wrong1, admin / wrong2, admin / wrong3, ...)
+  Effet   : après ~5 tentatives dans la fenêtre de temps, détection.
+  SENTRY  : Web Brute Force (HIGH)
+
+
+
+################################################################################
+#  RÉCAPITULATIF — 9 TYPES D'ATTAQUES SUR 3 MODÈLES IA
+################################################################################
+
+  MODÈLE RÉSEAU (RandomForest, supervisé) :
+      - Port Scan
+      - SYN Flood
+      - SSH Brute Force
+
+  MODÈLE WEB (texte, multi-classes) :
+      - SQL Injection
+      - XSS
+      - Command Injection
+      - Path Traversal
+
+  RÈGLE DE CADENCE :
+      - Web Brute Force
+
+  AUTOENCODEUR (non supervisé, zero-day) :
+      - Unknown Anomaly  (attaque jamais apprise)
+
+  RÉPONSE / MITIGATION :
+      - Blocage automatique (iptables) à la détection
+      - Kill-switch manuel depuis le dashboard  ->  page 403 pour l'attaquant
+
+================================================================================
+  ⚠️  NovaBank est volontairement vulnérable — usage pédagogique uniquement.
+================================================================================
